@@ -48,6 +48,12 @@ def test_build_llm_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
     assert type(llm).__name__ == "GeminiClient"
 
 
+def test_build_llm_ollama() -> None:
+    """No API key needed — Ollama is a local server, not a hosted API."""
+    llm = build_llm(_models(llm_provider="ollama", default_llm="phi3:mini"), _guard())
+    assert type(llm).__name__ == "OllamaClient"
+
+
 def test_build_llm_unknown_provider_raises() -> None:
     with pytest.raises(ToolConfigurationError) as excinfo:
         build_llm(_models(llm_provider="openai"), _guard())
@@ -65,6 +71,7 @@ def test_build_llm_unknown_provider_raises() -> None:
         ("placeholder", "PlaceholderImageClient"),
         ("gemini", "GeminiImageClient"),
         ("flux_schnell", "FluxSchnellClient"),
+        ("sd_cpp", "StableDiffusionCppClient"),
     ],
 )
 def test_build_image_by_provider(
@@ -72,6 +79,7 @@ def test_build_image_by_provider(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("TOGETHER_API_KEY", "test-key")
+    monkeypatch.setenv("SD_CPP_MODEL_PATH", "/models/sd1.5-q4.gguf")
     image = build_image_generator(_models(image_provider=provider), _guard())
     assert type(image).__name__ == expected
 

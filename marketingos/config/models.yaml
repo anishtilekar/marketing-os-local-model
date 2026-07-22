@@ -6,14 +6,23 @@
 # or model is an edit here, never a code change.
 
 # -- Text generation (LLM) --------------------------------------------------
-# Providers: gemini
+# Providers:
+#   gemini - Google's hosted API (needs GEMINI_API_KEY)
+#   ollama - fully local, zero-cost inference via a local Ollama server
+#            (https://ollama.com). No API key. Requires Ollama installed
+#            and the model pulled once (`ollama pull phi3:mini`). Set
+#            default_llm to the Ollama model tag you pulled (e.g.
+#            "phi3:mini" — Phi-3 Mini, small enough for usable CPU-only
+#            speed on 16 GB RAM). See tools/llm/ollama_client.py for setup
+#            details and the OLLAMA_BASE_URL override.
 llm_provider: gemini
 default_llm: gemini-2.0-flash
 fallback_llm: gemini-2.0-flash-001
 temperature: 0.7
 max_tokens: 8192
 # Free tier => zero rates. Set real per-1k-token rates to start pricing LLM
-# calls without any code change.
+# calls without any code change. Always zero under llm_provider: ollama —
+# there is no billing model for local CPU compute.
 llm_input_cost_per_1k: 0
 llm_output_cost_per_1k: 0
 
@@ -24,6 +33,16 @@ llm_output_cost_per_1k: 0
 #                  + billing enabled on the account)
 #   gemini       - Gemini 2.5 Flash Image (needs GEMINI_API_KEY; Gemini's
 #                  free tier does not cover image generation)
+#   sd_cpp       - fully local, zero-cost generation via stable-diffusion.cpp
+#                  running a quantized Stable Diffusion 1.5 checkpoint + an
+#                  LCM LoRA (~4 sampling steps instead of SD1.5's usual
+#                  ~20-30) — the realistic way to get usable speed on
+#                  CPU-only, 16 GB-RAM hardware. No API key; requires the
+#                  sd.cpp binary, a quantized SD1.5 GGUF checkpoint, and
+#                  (optionally, for LCM) a LoRA file, configured via
+#                  SD_CPP_BINARY_PATH / SD_CPP_MODEL_PATH / SD_CPP_LORA_DIR.
+#                  See tools/image/stable_diffusion_cpp_client.py for setup
+#                  details.
 # Switch image provider by changing this one line.
 image_provider: placeholder
 # Optional override; leave unset to use the selected provider's own default
@@ -47,7 +66,16 @@ video_provider: placeholder
 # without depending on Together AI billing or Gemini image quota.
 #
 # To restore full media generation once billing/quota is sorted, flip:
-#   image_provider: flux_schnell   (or gemini)
+#   image_provider: flux_schnell   (or gemini, or sd_cpp for a fully local,
+#                                   zero-cost path — see above)
 #   video_provider: local_assembler
 # No other code or frontend change is needed — the API always serves
 # whatever bytes exist on disk for a given asset.
+#
+# Fully local profile (no API keys, no billing, no network egress):
+#   llm_provider: ollama
+#   default_llm: phi3:mini
+#   image_provider: sd_cpp
+# Everything else in this file stays the same. See the provider comments
+# above for one-time setup (pulling the Ollama model, downloading the
+# quantized SD1.5 checkpoint + LCM LoRA).

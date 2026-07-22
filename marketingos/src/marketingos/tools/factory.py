@@ -42,8 +42,9 @@ from marketingos.tools.image import (
     FluxSchnellClient,
     GeminiImageClient,
     PlaceholderImageClient,
+    StableDiffusionCppClient,
 )
-from marketingos.tools.llm import GeminiClient
+from marketingos.tools.llm import GeminiClient, OllamaClient
 from marketingos.tools.video import PlaceholderVideoClient, VideoAssembler
 
 __all__ = [
@@ -70,8 +71,20 @@ def _build_gemini_llm(models: ModelSettings, guard: CostGuard) -> LanguageModelP
     )
 
 
+def _build_ollama_llm(models: ModelSettings, guard: CostGuard) -> LanguageModelPort:
+    # default_llm names the Ollama model tag directly (e.g. "phi3:mini"),
+    # same convention as _build_gemini_llm — no optional-override fallback
+    # needed since (unlike image_provider) there's only one default_llm field.
+    return OllamaClient(
+        cost_guard=guard,
+        model=models.default_llm,
+        default_max_output_tokens=models.max_tokens,
+    )
+
+
 _LLM_PROVIDERS: dict[str, LLMBuilder] = {
     "gemini": _build_gemini_llm,
+    "ollama": _build_ollama_llm,
 }
 
 
@@ -104,10 +117,19 @@ def _build_placeholder_image(
     return PlaceholderImageClient()
 
 
+def _build_sd_cpp_image(models: ModelSettings, guard: CostGuard) -> ImageGenerationPort:
+    # model_path/lora_dir/binary_path are machine-local install paths, read
+    # from environment variables inside StableDiffusionCppClient itself
+    # (SD_CPP_MODEL_PATH etc.) rather than from models.yaml — same reasoning
+    # as an API key: they vary per machine, not per campaign.
+    return StableDiffusionCppClient(cost_guard=guard)
+
+
 _IMAGE_PROVIDERS: dict[str, ImageBuilder] = {
     "gemini": _build_gemini_image,
     "flux_schnell": _build_flux_image,
     "placeholder": _build_placeholder_image,
+    "sd_cpp": _build_sd_cpp_image,
 }
 
 

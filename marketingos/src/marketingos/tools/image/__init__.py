@@ -18,6 +18,12 @@ from .image_gen_client import (
     ImageGenerationRequest,
 )
 from .placeholder_image_client import PlaceholderImageClient
+from .stable_diffusion_cpp_client import (
+    SD_CPP_BINARY_PATH_ENV,
+    SD_CPP_LORA_DIR_ENV,
+    SD_CPP_MODEL_PATH_ENV,
+    StableDiffusionCppClient,
+)
 
 __all__ = [
     "Compositor",
@@ -30,5 +36,9 @@ __all__ = [
     "ImageGenerationRequest",
     "ImageMediaType",
     "PlaceholderImageClient",
+    "SD_CPP_BINARY_PATH_ENV",
+    "SD_CPP_LORA_DIR_ENV",
+    "SD_CPP_MODEL_PATH_ENV",
+    "StableDiffusionCppClient",
     "TOGETHER_API_KEY_ENV",
 ]
