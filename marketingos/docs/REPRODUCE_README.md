@@ -1,57 +1,82 @@
-# How to Reproduce a MarketingOS Campaign
+# How to Reproduce a MarketingOS Campaign — Local-Model Edition
 
 A short guide to running the pipeline yourself and finding every output it
-produces. Written for someone running the project for the first time.
+produces. In this edition, **all text is generated locally** (Ollama + Llama 3)
+and only the **post images** use a hosted API. Written for someone running the
+project for the first time.
 
 ---
 
 ## What you need
 
-- **Python 3.11+** with the project's virtual environment (`.venv` at the repo
-  root, already set up).
+- **Python 3.12+** with the project's virtual environment (`.venv` at the repo
+  root).
 - **Node.js 18+** (only if you want the web UI; the API works without it).
-- **A Google Gemini API key** (free tier is fine). Get one at
-  <https://aistudio.google.com/apikey>.
+- **[Ollama](https://ollama.com)** installed and running — this is the local
+  text model. No API key.
+- **A [Together AI](https://api.together.xyz) API key** — *only* for hosted image
+  generation (`ideogram` / `flux_schnell`). Not needed if you use the local
+  `sd_cpp` or `placeholder` image provider.
 
 ---
 
-## Step 1 — Put your API key in `.env`
+## Step 1 — Install the local model
 
-Create/edit **`marketingos/.env`** (copy from `marketingos/.env.example`):
+Install Ollama, then pull the default text model once:
 
+```powershell
+ollama pull llama3
 ```
-GEMINI_API_KEY=your-key-here
-```
 
-The backend loads this file automatically on startup — you do **not** need to
-export anything in your shell.
+Ollama serves on `http://localhost:11434` by default. It must be running while
+you generate a campaign (the installer usually keeps it running in the
+background). Override the URL with `OLLAMA_BASE_URL` in `.env` if it listens
+elsewhere.
+
+> **Why Llama 3?** It reliably produces the strict JSON the planner and
+> strategist require. A smaller model (e.g. `phi3:mini`) is faster but less
+> reliable — set it as `default_llm` only if you accept more retries.
 
 ---
 
-## Step 2 — Confirm the model in the config
+## Step 2 — Configure providers
 
-Open `marketingos/config/models.yaml` and `marketingos/config/agents.yaml`.
-The model should be one your account can actually call. This project uses:
+Open **`marketingos/config/models.yaml`**. Text is already local:
 
 ```yaml
-default_llm: gemini-2.0-flash
+llm_provider: ollama
+default_llm: llama3:latest
 ```
 
-> If you ever get a **403 "project denied access"**, it almost always means the
-> configured model name is not available to your account — not that your key is
-> bad. List the models your key can use and pick one that appears there:
-> `GET https://generativelanguage.googleapis.com/v1beta/models?key=YOUR_KEY`
+Then pick an **image provider**:
 
-Image and video are set to **placeholder** providers (`image_provider:
-placeholder`, `video_provider: placeholder`) so generation costs **₹0**. Swap
-these to real providers (e.g. `flux_schnell`) in the same YAML if you want real
-media — no code changes needed.
+| Set `image_provider:` | Needs | Cost/image |
+|---|---|---|
+| `ideogram` *(default)* | `TOGETHER_API_KEY` | ~₹5.22 ($0.06) |
+| `flux_schnell` | `TOGETHER_API_KEY` | ~₹0.26 ($0.003) |
+| `sd_cpp` | local stable-diffusion.cpp (see client docs) | ₹0 |
+| `placeholder` | nothing | ₹0 |
+
+For a hosted provider, put the key in **`marketingos/.env`** (copy from
+`.env.example`):
+
+```
+TOGETHER_API_KEY=your-key-here
+```
+
+The backend loads `.env` automatically on startup — you do **not** need to
+export anything. For a completely free, key-less run, set `image_provider:
+placeholder`.
+
+> **Note:** `--reload` (below) watches `.py` files only. If you edit a `.yaml`
+> config or `.env`, **restart** uvicorn (Ctrl+C, then relaunch) to pick it up.
 
 ---
 
 ## Step 3 — Start the backend
 
-From the `marketingos/` folder:
+From the `marketingos/` folder (start it here so runs land in
+`marketingos/data/runs/`):
 
 ```powershell
 cd C:\Users\Admin\MarketingOS\marketingos
@@ -60,9 +85,6 @@ cd C:\Users\Admin\MarketingOS\marketingos
 
 You should see `Application startup complete`. The API is now at
 <http://localhost:8000> (health check: <http://localhost:8000/health>).
-
-> **Note:** `--reload` watches `.py` files only. If you edit a `.yaml` config or
-> the `.env`, **restart** uvicorn (Ctrl+C, then relaunch) to pick up the change.
 
 ---
 
@@ -77,15 +99,16 @@ npm run dev
 ```
 
 Open <http://localhost:5173>, enter a website URL (e.g. `https://www.nike.in/`),
-and submit. The progress screen animates the 10 stages; when it finishes it
-shows the results dashboard.
+set the **budget in ₹** (default 100 — enough for five Ideogram images ≈ ₹26),
+and submit. The progress screen animates the ten stages; when it finishes it
+shows the results dashboard with the plan and generated images.
 
 **Option B — API directly:**
 
 ```powershell
 curl -X POST http://localhost:8000/runs `
   -H "Content-Type: application/json" `
-  -d '{"website_url": "https://www.nike.in/"}'
+  -d '{"website_url": "https://www.nike.in/", "budget_usd": "100"}'
 ```
 
 The response includes a `run_id`. Poll status with:
@@ -93,6 +116,9 @@ The response includes a `run_id`. Poll status with:
 ```powershell
 curl http://localhost:8000/runs/<run_id>
 ```
+
+> A full run takes roughly **15–20 minutes** — most of it is local CPU inference
+> for the text stages. Keep the machine awake.
 
 ---
 
@@ -104,21 +130,18 @@ Everything for a run lives under **`marketingos/data/runs/<run-id>/`**:
 |--------|----------|
 | Run status, budget, timeline | `run.json` |
 | **Per-stage results + quality scores** (the main content) | `eval/<AgentName>_eval.json` |
-| Synthetic source pack | `eval/SyntheticSourceAgent_eval.json` |
-| Business-context analysis | `eval/BusinessAnalysisAgent_eval.json` |
 | Content strategy | `eval/StrategistAgent_eval.json` |
 | Seven-day plan (5 posts + 2 videos) | `eval/PlannerAgent_eval.json` |
 | Captions | `eval/CopywriterAgent_eval.json` |
 | Image prompts / video shot plans | `eval/DesignerAgent_eval.json`, `eval/VideoDirectorAgent_eval.json` |
 | Quality report | `05_qa/qa_report.json` |
-| **Spend log** (proves cost ≤ ₹100) | `06_cost/cost_ledger.json` |
-| Final rendered images & videos | `04_creatives/posts/`, `04_creatives/videos/` |
-| Final packaged zip | `package/` |
+| **Spend log** | `06_cost/cost_ledger.json` |
+| Final images & videos | `package/…/assets/images/`, `package/…/assets/videos/` |
+| Final packaged zip | `package/…/package/campaign.zip` |
 
-Each `eval/*.json` file has three useful parts:
-- **`score`** — a 0–100 quality score for that stage.
-- **`validation`** — whether the output passed structural checks.
-- **`artifacts`** — the actual generated content (as JSON).
+Each `eval/*.json` file has three useful parts: **`score`** (0–100), a
+**`validation`** block (did it pass structural checks), and **`artifacts`** (the
+actual generated content).
 
 ---
 
@@ -126,18 +149,20 @@ Each `eval/*.json` file has three useful parts:
 
 | Symptom | Cause & fix |
 |---------|-------------|
-| **403 "project denied access"** | Configured model isn't available to your account. List your models (Step 2) and set an available one. |
-| **429 "quota exceeded"** | Gemini free-tier per-minute limit. Wait ~60 seconds and retry; the system also retries automatically with backoff. |
-| **Run fails at packaging** | Older builds hard-blocked on failed quality checks. This is now advisory — pull the latest code. |
-| **`.env` changes ignored** | Restart uvicorn — `--reload` doesn't watch `.env`. |
-| **Empty `04_creatives` / `package`** | The run didn't reach packaging, or image/video are in placeholder mode. See the run's `run.json` `status`/`error`. |
+| **`Could not reach Ollama`** | Ollama isn't running. Start it (the app, or `ollama serve`), and confirm `ollama list` shows your model. |
+| **`model 'llama3' not found`** | Pull it: `ollama pull llama3`. |
+| **Run fails with `InsufficientBudgetError`** | The run budget is below the image cost. Raise the budget (Ideogram needs ≈ ₹26 for five images; the default is ₹100), or switch to a free image provider. |
+| **`429` / rate limit from the image API** | The image client retries with backoff automatically; a very tight tier may still be slow. Consider `flux_schnell` (cheaper) or a dedicated endpoint. |
+| **`model_not_available` (Together)** | The model id isn't serverless on your account. Set `default_image_model` to a serverless one (e.g. `black-forest-labs/FLUX.1-schnell`). |
+| **`.env` changes ignored** | Restart uvicorn — `--reload` doesn't watch `.env` or `.yaml`. |
+| **Empty `package` / no images** | The run didn't reach packaging (check `run.json` `status`/`error`), or image generation failed — see the backend logs. |
 
 ---
 
 ## A note on cost
 
-With **Gemini free tier** for text and **placeholder providers** for image/video,
-a full run costs **₹0**. If you switch to paid image/video providers, the
-`cost_ledger.json` spend log tracks every charge in INR and the built-in cost
-guard stops the run before it exceeds the budget set in
-`config/budget.yaml` (default ₹100).
+Text is **always ₹0** — it runs on the local model, which has no billing model.
+The only spend is hosted image generation: **Ideogram 4.0 ≈ ₹26 for a five-image
+run**, or **FLUX schnell ≈ ₹1.30**. Use `image_provider: sd_cpp` or `placeholder`
+for a **₹0** run. Every charge is tracked in `cost_ledger.json`, and the cost
+guard stops a run before it exceeds the budget set per-run (default ₹100).
