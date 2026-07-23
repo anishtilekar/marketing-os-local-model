@@ -10,14 +10,24 @@
 #   gemini - Google's hosted API (needs GEMINI_API_KEY)
 #   ollama - fully local, zero-cost inference via a local Ollama server
 #            (https://ollama.com). No API key. Requires Ollama installed
-#            and the model pulled once (`ollama pull phi3:mini`). Set
-#            default_llm to the Ollama model tag you pulled (e.g.
-#            "phi3:mini" — Phi-3 Mini, small enough for usable CPU-only
-#            speed on 16 GB RAM). See tools/llm/ollama_client.py for setup
-#            details and the OLLAMA_BASE_URL override.
-llm_provider: gemini
-default_llm: gemini-2.0-flash
-fallback_llm: gemini-2.0-flash-001
+#            and the model pulled once (`ollama pull llama3`). Set
+#            default_llm to the Ollama model tag you pulled.
+#            Model choice on CPU-only / 16 GB RAM:
+#              llama3        - Llama 3 8B. Default: follows the agents' strict
+#                              JSON schemas reliably (the planner's 7-item plan
+#                              validates first-try) and, because it stops
+#                              cleanly instead of rambling, is no slower on CPU
+#                              than the smaller model below.
+#              phi3:mini     - Phi-3 Mini 3.8B. Lighter and quicker to pull, but
+#                              intermittently drops JSON fields or derails on the
+#                              stricter agents; the planner's repair layer and
+#                              the retry budget exist to absorb that. Fine for a
+#                              lighter footprint, less reliable end-to-end.
+#            See tools/llm/ollama_client.py for setup details and the
+#            OLLAMA_BASE_URL override.
+llm_provider: ollama
+default_llm: llama3:latest
+fallback_llm: llama3:latest
 temperature: 0.7
 max_tokens: 8192
 # Free tier => zero rates. Set real per-1k-token rates to start pricing LLM
@@ -28,6 +38,17 @@ llm_output_cost_per_1k: 0
 
 # -- Image generation -------------------------------------------------------
 # Providers:
+#   ideogram     - Ideogram 4.0 on Together AI (needs TOGETHER_API_KEY). Frontier
+#                  text rendering + high-fidelity output; ~$0.06/image. Higher
+#                  rate limits than FLUX schnell's free tier. Native negative
+#                  prompt. See tools/image/ideogram_client.py.
+#   leonardo     - Leonardo AI hosted API (needs LEONARDO_API_KEY). Credit-
+#                  metered: the free tier grants a daily credit budget (~150),
+#                  and the client defaults to the cheapest useful settings
+#                  (512x512, 1 image/call, lean steps, Alchemy off) to stretch
+#                  that to the most images per day. The credits each image
+#                  actually cost are logged (apiCreditCost). See
+#                  tools/image/leonardo_client.py.
 #   placeholder  - local Pillow render, no API key (demo-safe, no billing)
 #   flux_schnell - FLUX.1 [schnell] via Together AI (needs TOGETHER_API_KEY
 #                  + billing enabled on the account)
@@ -43,13 +64,19 @@ llm_output_cost_per_1k: 0
 #                  SD_CPP_BINARY_PATH / SD_CPP_MODEL_PATH / SD_CPP_LORA_DIR.
 #                  See tools/image/stable_diffusion_cpp_client.py for setup
 #                  details.
-# Switch image provider by changing this one line.
-image_provider: placeholder
-# Optional override; leave unset to use the selected provider's own default
-# model id (so flipping image_provider alone is enough to switch).
-# default_image_model: black-forest-labs/FLUX.1-schnell-Free
+# Switch image provider by changing this one line. Text generation is
+# independent (llm_provider above) — it stays on the local LLM regardless.
+image_provider: ideogram
+# Optional model override (a Together model id / Leonardo UUID). Leave unset to
+# use the selected provider's own default: ideogram -> ideogram/ideogram-4.0,
+# leonardo -> DreamShaper v7. For flux_schnell set the paid serverless model
+# black-forest-labs/FLUX.1-schnell (the -Free endpoint is no longer serverless).
+# default_image_model: ideogram/ideogram-4.0
 image_quality: standard
-image_cost_per_image: 0
+# Per-image price recorded on the cost ledger, in the ledger currency (INR).
+# Ideogram 4.0 is ~$0.06/image on Together; at ~₹87/USD that is ≈ ₹5.22.
+# (FLUX.1-schnell would be ~₹0.26.) Set to 0 for local sd_cpp / placeholder.
+image_cost_per_image: 5.22
 
 # -- Video generation -------------------------------------------------------
 # Providers:

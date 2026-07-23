@@ -49,6 +49,7 @@ from marketingos.tools.base import Tool
 
 __all__ = [
     "DEFAULT_MODEL",
+    "LOCAL_MAX_OUTPUT_TOKENS",
     "OLLAMA_BASE_URL_ENV",
     "OllamaClient",
     "OllamaRequest",
@@ -62,6 +63,14 @@ TEXT_GENERATION: Final[str] = "text_generation"
 #: Ollama's tag for Phi-3 Mini (3.8B instruct) — small enough for CPU-only,
 #: 16 GB-RAM inference at usable speed.
 DEFAULT_MODEL: Final[str] = "phi3:mini"
+
+#: Hard ceiling on ``num_predict`` for local CPU inference. ``models.max_tokens``
+#: is tuned for a hosted API's throughput (e.g. 8192); handing that straight to
+#: a CPU-only model as its generation length makes a single structured-JSON call
+#: run for many minutes and blow the request timeout — which is exactly how the
+#: strategist step failed. Every agent's JSON output fits comfortably under this
+#: bound, so the client clamps ``default_max_output_tokens`` to it.
+LOCAL_MAX_OUTPUT_TOKENS: Final[int] = 2048
 
 #: Environment variable overriding where the local Ollama server listens.
 OLLAMA_BASE_URL_ENV: Final[str] = "OLLAMA_BASE_URL"
@@ -108,7 +117,7 @@ class OllamaClient(Tool[OllamaRequest, OllamaResponse]):
         model: str = DEFAULT_MODEL,
         default_max_output_tokens: int = 2048,
         http_client: httpx.AsyncClient | None = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float = 600.0,
     ) -> None:
         """Initialise the client.
 
@@ -120,11 +129,19 @@ class OllamaClient(Tool[OllamaRequest, OllamaResponse]):
                 ``OLLAMA_BASE_URL`` environment variable, then
                 ``http://localhost:11434``.
             model: Ollama model tag to call (must already be pulled).
+            default_max_output_tokens: Requested generation length, clamped
+                to :data:`LOCAL_MAX_OUTPUT_TOKENS`. Callers typically pass the
+                shared ``models.max_tokens`` setting (tuned for a hosted API's
+                speed, e.g. 8192); forwarding that verbatim as ``num_predict``
+                makes CPU inference run for minutes and time out, so it is
+                capped here.
             http_client: Transport to use. Defaults to a client owned by
                 this instance; tests inject one with a mock transport.
-            timeout_seconds: Per-request timeout. Generous default — CPU
-                inference is slower than a hosted API, especially on the
-                first call after the model is loaded into memory.
+            timeout_seconds: Per-request timeout. CPU inference is slower than
+                a hosted API — even the clamped generation length can take a
+                few minutes on the first call after the model is loaded into
+                memory — so the default is generous. A request that exceeds it
+                raises an actionable :class:`ToolExecutionError`.
         """
         resolved_base_url = (
             base_url
@@ -133,10 +150,22 @@ class OllamaClient(Tool[OllamaRequest, OllamaResponse]):
         )
         self._base_url = resolved_base_url.rstrip("/")
         self._model = model
-        self._default_max_output_tokens = default_max_output_tokens
+        # Clamp to a local-sane ceiling: models.max_tokens (e.g. 8192) is a
+        # hosted-API throughput knob, and using it as num_predict makes CPU
+        # inference run for many minutes and time out. See LOCAL_MAX_OUTPUT_TOKENS.
+        self._default_max_output_tokens = min(
+            default_max_output_tokens, LOCAL_MAX_OUTPUT_TOKENS
+        )
+        self._timeout_seconds = timeout_seconds
         self._cost_guard = cost_guard
         self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
         self._logger = logger.bind(component="OllamaClient", model=model)
+        if self._default_max_output_tokens < default_max_output_tokens:
+            self._logger.bind(
+                event="ollama.num_predict.capped",
+                requested=default_max_output_tokens,
+                capped_to=self._default_max_output_tokens,
+            ).debug("Capped generation length for local CPU inference")
 
     # -- Tool identity -------------------------------------------------------
 
@@ -210,6 +239,7 @@ class OllamaClient(Tool[OllamaRequest, OllamaResponse]):
             "system": payload.system_prompt,
             "prompt": payload.user_prompt,
             "stream": False,
+            "format": "json",
             "options": {
                 "temperature": payload.temperature,
                 "num_predict": payload.max_output_tokens,
@@ -231,6 +261,17 @@ class OllamaClient(Tool[OllamaRequest, OllamaResponse]):
                 f"Ollama returned {exc.response.status_code} for model "
                 f"{self._model!r}: {exc.response.text[:500]}. If the model "
                 f"isn't pulled yet, run `ollama pull {self._model}`."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            # ReadTimeout stringifies to "", so never interpolate the exception
+            # here — report the timeout and the generation length that caused it.
+            raise ToolExecutionError(
+                f"Ollama request to model {self._model!r} timed out after "
+                f"{self._timeout_seconds:.0f}s (num_predict="
+                f"{payload.max_output_tokens}). CPU inference of this model is "
+                "too slow for that generation length on this hardware — lower "
+                "models.max_tokens, use a smaller model, or raise "
+                "timeout_seconds."
             ) from exc
         except httpx.HTTPError as exc:
             raise ToolExecutionError(

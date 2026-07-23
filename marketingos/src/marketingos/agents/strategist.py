@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -40,7 +41,7 @@ from marketingos.agents.business_analysis import (
     LanguageModelPort,
     extract_json_object,
 )
-from marketingos.models.business_context import BusinessContext
+from marketingos.models.business_context import Assumption, BusinessContext, Fact
 from marketingos.prompts.registry import get_prompt_registry
 
 __all__ = [
@@ -245,12 +246,20 @@ class StrategistAgent(BaseAgent[BusinessContext, Strategy]):
             UngroundedStrategyError: If the strategy cites nonexistent
                 context ids.
         """
+        fact_labels, assumption_labels = self._context_labels(payload)
+        id_by_label: dict[str, str] = {
+            label: str(fact.id) for label, fact in fact_labels.items()
+        }
+        id_by_label.update(
+            {label: str(a.id) for label, a in assumption_labels.items()}
+        )
         raw = await self._llm.complete(
             system_prompt=self._system_prompt(),
-            user_prompt=self._user_prompt(payload),
+            user_prompt=self._user_prompt(payload, fact_labels, assumption_labels),
         )
         try:
             data = extract_json_object(raw)
+            self._relabel_citations(data, id_by_label)
             source_context_run_id = (payload.metadata or {}).get(
                 "business_analysis_run_id", str(payload.id)
             )
@@ -325,8 +334,67 @@ class StrategistAgent(BaseAgent[BusinessContext, Strategy]):
         return self.load_prompt(self._settings.system_prompt_template)
 
     @staticmethod
-    def _user_prompt(context: BusinessContext) -> str:
-        """Serialise the strategy input as compact JSON."""
+    def _context_labels(
+        context: BusinessContext,
+    ) -> tuple[dict[str, Fact], dict[str, Assumption]]:
+        """Map short labels the model can cite (``F1``, ``A1``, …) to context.
+
+        Facts and assumptions carry random UUID ids, which a small local model
+        cannot reproduce verbatim in ``grounded_in`` — it drops or mangles them,
+        failing grounding validation on every attempt. Presenting each under a
+        short label (``F*`` for facts, ``A*`` for assumptions — the scheme this
+        agent's prompt already documents) and mapping the label back to the real
+        id keeps grounding intact without depending on UUID-copying accuracy.
+        """
+        fact_labels = {
+            f"F{index}": fact
+            for index, fact in enumerate(context.observed_facts, start=1)
+        }
+        assumption_labels = {
+            f"A{index}": assumption
+            for index, assumption in enumerate(context.assumptions, start=1)
+        }
+        return fact_labels, assumption_labels
+
+    @staticmethod
+    def _relabel_citations(data: dict[str, Any], id_by_label: dict[str, str]) -> None:
+        """Translate cited short labels back to real ids in ``data``, in place.
+
+        Unknown labels are left untouched so :meth:`_validate_grounding` still
+        rejects genuinely invalid citations.
+        """
+
+        def _remap(ids: object) -> object:
+            if not isinstance(ids, list):
+                return ids
+            return [id_by_label.get(str(cite), str(cite)) for cite in ids]
+
+        goals = data.get("goals")
+        if isinstance(goals, list):
+            for goal in goals:
+                if isinstance(goal, dict) and "grounded_in" in goal:
+                    goal["grounded_in"] = _remap(goal["grounded_in"])
+        audience = data.get("target_audience")
+        if isinstance(audience, dict) and "grounded_in" in audience:
+            audience["grounded_in"] = _remap(audience["grounded_in"])
+        pillars = data.get("content_pillars")
+        if isinstance(pillars, list):
+            for pillar in pillars:
+                if isinstance(pillar, dict) and "grounded_in" in pillar:
+                    pillar["grounded_in"] = _remap(pillar["grounded_in"])
+
+    @staticmethod
+    def _user_prompt(
+        context: BusinessContext,
+        fact_labels: dict[str, Fact],
+        assumption_labels: dict[str, Assumption],
+    ) -> str:
+        """Serialise the strategy input as compact JSON.
+
+        Facts and assumptions are keyed by their short label (see
+        :meth:`_context_labels`), not their UUID, so the model can cite them
+        back accurately in ``grounded_in``.
+        """
 
         def _statements(category: str) -> list[str]:
             return list(
@@ -342,20 +410,20 @@ class StrategistAgent(BaseAgent[BusinessContext, Strategy]):
                 "subject": context.business_name,
                 "facts": [
                     {
-                        "id": str(fact.id),
+                        "id": label,
                         "category": fact.category,
                         "statement": fact.statement,
                         "confidence": fact.confidence_score,
                     }
-                    for fact in context.observed_facts
+                    for label, fact in fact_labels.items()
                 ],
                 "assumptions": [
                     {
-                        "id": str(assumption.id),
+                        "id": label,
                         "statement": assumption.statement,
                         "confidence": assumption.confidence_score,
                     }
-                    for assumption in context.assumptions
+                    for label, assumption in assumption_labels.items()
                 ],
                 "offerings": _statements("products_services"),
                 "brand_messages": _statements("brand_messaging"),

@@ -5,7 +5,7 @@ export default function CreateRun({ recentRuns, onRunStarted, onOpenRun }) {
   const [websiteUrl, setWebsiteUrl] = useState("");
   const [businessName, setBusinessName] = useState("");
   const [instagramUsername, setInstagramUsername] = useState("");
-  const [budgetUsd, setBudgetUsd] = useState("10");
+  const [budgetUsd, setBudgetUsd] = useState("100");
   const [openId, setOpenId] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
@@ -19,7 +19,7 @@ export default function CreateRun({ recentRuns, onRunStarted, onOpenRun }) {
         websiteUrl: websiteUrl.trim(),
         businessName: businessName.trim(),
         instagramUsername: instagramUsername.trim().replace(/^@/, ""),
-        budgetUsd: budgetUsd.trim() || "10",
+        budgetUsd: budgetUsd.trim() || "100",
       });
       onRunStarted(run_id);
     } catch (err) {
@@ -80,11 +80,11 @@ export default function CreateRun({ recentRuns, onRunStarted, onOpenRun }) {
             />
           </div>
           <div className="field">
-            <label>Budget (USD)</label>
+            <label>Budget (₹ INR)</label>
             <input
               type="number"
-              min="0.01"
-              step="0.01"
+              min="1"
+              step="1"
               value={budgetUsd}
               onChange={(e) => setBudgetUsd(e.target.value)}
             />

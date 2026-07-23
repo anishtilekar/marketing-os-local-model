@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import random
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Final
@@ -74,6 +75,11 @@ _DEFAULT_OUTPUT_DIR: Final[Path] = Path("data/cache/generated_images")
 _MAX_STEPS: Final[int] = 4
 _DEFAULT_STEPS: Final[int] = 4
 
+#: HTTP statuses worth retrying with backoff rather than failing the run: 429
+#: (Together's dynamic serverless rate limit — the DesignerAgent fires all post
+#: images at once, so a burst routinely trips it), plus transient 500/503.
+_RETRYABLE_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 503})
+
 #: Provider size constraints: multiples of 16, within this pixel range.
 _SIZE_GRID: Final[int] = 16
 _MIN_SIZE: Final[int] = 256
@@ -112,6 +118,10 @@ class FluxSchnellClient(Tool[ImageGenerationRequest, GeneratedImageRef]):
         compositor: Compositor | None = None,
         http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 120.0,
+        max_retries: int = 8,
+        retry_base_delay_seconds: float = 2.0,
+        retry_max_delay_seconds: float = 30.0,
+        max_concurrency: int = 2,
     ) -> None:
         """Initialise the client.
 
@@ -134,6 +144,16 @@ class FluxSchnellClient(Tool[ImageGenerationRequest, GeneratedImageRef]):
             http_client: Transport to use. Defaults to a client owned by
                 this instance; tests inject one with a mock transport.
             timeout_seconds: Per-request timeout for the default client.
+            max_retries: How many times to retry a transient failure (429
+                rate limit, 500, 503, or a transport error) before giving up.
+                Set to ``0`` to disable retrying.
+            retry_base_delay_seconds: Base for exponential backoff, used when
+                the provider does not supply its own ``Retry-After`` delay.
+            retry_max_delay_seconds: Ceiling on any single backoff wait.
+            max_concurrency: Most requests this client will have in flight at
+                once. The DesignerAgent generates every post image concurrently;
+                capping in-flight requests keeps that burst from tripping
+                Together's serverless rate limit in the first place.
 
         Raises:
             ToolConfigurationError: If no API key is available.
@@ -154,6 +174,10 @@ class FluxSchnellClient(Tool[ImageGenerationRequest, GeneratedImageRef]):
         self._compositor = compositor or Compositor()
         self._cost_guard = cost_guard
         self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay_seconds
+        self._retry_max_delay = retry_max_delay_seconds
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._logger = logger.bind(component="FluxSchnellClient", model=model)
 
     # -- Tool identity -------------------------------------------------------
@@ -234,23 +258,7 @@ class FluxSchnellClient(Tool[ImageGenerationRequest, GeneratedImageRef]):
             "n": 1,
             "response_format": "b64_json",
         }
-        try:
-            response = await self._client.post(
-                _API_URL,
-                json=body,
-                headers={"Authorization": f"Bearer {self._api_key}"},
-            )
-            response.raise_for_status()
-            data = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise ToolExecutionError(
-                f"Together returned {exc.response.status_code} for model "
-                f"{self._model!r}: {exc.response.text[:500]}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ToolExecutionError(
-                f"Together image request failed for model {self._model!r}: {exc}"
-            ) from exc
+        data = await self._post_with_retry(body)
 
         raw_bytes = self._extract_image_bytes(data)
         normalized = await asyncio.to_thread(
@@ -278,6 +286,80 @@ class FluxSchnellClient(Tool[ImageGenerationRequest, GeneratedImageRef]):
             height=payload.height,
             media_type=payload.media_type.value,
         )
+
+    async def _post_with_retry(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST ``body`` to Together, retrying transient failures with backoff.
+
+        In-flight requests are gated by a semaphore so the DesignerAgent's
+        concurrent burst never exceeds ``max_concurrency`` at once; a 429/500/503
+        or transport error is then retried with exponential backoff (honouring a
+        ``Retry-After`` header when present) up to ``max_retries``. The backoff
+        sleep happens outside the semaphore, so a rate-limited request frees its
+        slot for the others while it waits.
+
+        Raises:
+            ToolExecutionError: For a non-retryable status, or a transient one
+                that survives every retry.
+        """
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with self._semaphore:
+                    response = await self._client.post(
+                        _API_URL, json=body, headers=headers
+                    )
+                    response.raise_for_status()
+                    return response.json()  # type: ignore[no-any-return]
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status not in _RETRYABLE_STATUSES or attempt == self._max_retries:
+                    raise ToolExecutionError(
+                        f"Together returned {status} for model "
+                        f"{self._model!r}: {exc.response.text[:500]}"
+                    ) from exc
+                delay = self._retry_delay(exc.response, attempt)
+                self._logger.bind(
+                    event="flux_schnell.retry",
+                    status=status,
+                    attempt=attempt + 1,
+                    delay_seconds=round(delay, 2),
+                ).warning("Transient Together error; backing off before retry")
+                await asyncio.sleep(delay)
+            except httpx.HTTPError as exc:
+                if attempt == self._max_retries:
+                    raise ToolExecutionError(
+                        f"Together image request failed for model "
+                        f"{self._model!r}: {exc}"
+                    ) from exc
+                delay = self._backoff(attempt) + random.uniform(0.0, 1.0)
+                self._logger.bind(
+                    event="flux_schnell.retry",
+                    attempt=attempt + 1,
+                    delay_seconds=round(delay, 2),
+                ).warning("Transient Together transport error; backing off")
+                await asyncio.sleep(delay)
+        raise ToolExecutionError(  # pragma: no cover - loop returns or raises first
+            f"Together image request failed for model {self._model!r}: "
+            "retries exhausted"
+        )
+
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        """Seconds to wait before the next attempt, capped and jittered.
+
+        Prefers the provider's ``Retry-After`` header (seconds) when present,
+        otherwise exponential backoff. Jitter desynchronises the concurrent
+        post-image requests so they do not all retry in the same instant.
+        """
+        # Retry-After is an integer number of seconds per RFC 7231 (or an
+        # HTTP-date, which .isdigit() correctly rejects -> we fall back to
+        # exponential backoff for anything non-numeric).
+        retry_after = response.headers.get("Retry-After", "")
+        base = float(retry_after) if retry_after.isdigit() else self._backoff(attempt)
+        return min(base, self._retry_max_delay) + random.uniform(0.0, 1.0)
+
+    def _backoff(self, attempt: int) -> float:
+        """Exponential backoff for ``attempt`` (0-indexed), capped."""
+        return float(min(self._retry_base_delay * (2**attempt), self._retry_max_delay))
 
     @staticmethod
     def _compose_prompt(payload: ImageGenerationRequest) -> str:

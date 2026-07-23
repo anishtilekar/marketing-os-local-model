@@ -337,9 +337,10 @@ class BusinessAnalysisAgent(BaseAgent[ResearchResult, BusinessContext]):
                 schema validation, restates a fact, or cites unknown fact
                 ids. Retryable — regeneration frequently fixes it.
         """
+        labels = self._fact_labels(facts)
         raw = await self._llm.complete(
             system_prompt=self._system_prompt(),
-            user_prompt=self._user_prompt(facts, subject=subject),
+            user_prompt=self._user_prompt(labels, subject=subject),
         )
         try:
             data = extract_json_object(raw)
@@ -347,35 +348,56 @@ class BusinessAnalysisAgent(BaseAgent[ResearchResult, BusinessContext]):
             if not isinstance(entries, list):
                 raise ValueError("'assumptions' must be a JSON array")
             entries = entries[: self._settings.max_assumptions]
-            fact_ids = {str(fact.id) for fact in facts}
             assumptions = tuple(
-                self._build_assumption(entry, fact_ids=fact_ids)
-                for entry in entries
+                self._build_assumption(entry, labels=labels) for entry in entries
             )
             self._check_separation(assumptions, facts)
         except (KeyError, TypeError, ValueError) as exc:
             raise MalformedAnalysisError(
-                f"Language model returned unusable analysis output: {exc}",
+                f"Language model returned unusable analysis output: {exc} "
+                f"(raw response: {raw[:800]!r})",
                 agent_name=self.name,
                 run_id=run_id,
             ) from exc
         return assumptions
 
     @staticmethod
-    def _build_assumption(entry: dict[str, Any], *, fact_ids: set[str]) -> Assumption:
+    def _fact_labels(facts: tuple[Fact, ...]) -> dict[str, Fact]:
+        """Map short, model-friendly labels (``f1``, ``f2``, …) to facts.
+
+        Facts carry random UUID ids, which a small local model cannot copy
+        back verbatim into ``based_on_fact_ids`` — it drops or mangles them,
+        failing citation validation on every attempt. Presenting each fact
+        under a short sequential label the model can trivially echo, then
+        mapping the label back to the real fact here, keeps citation grounding
+        intact without depending on UUID-copying accuracy.
+        """
+        return {f"f{index}": fact for index, fact in enumerate(facts, start=1)}
+
+    @staticmethod
+    def _build_assumption(
+        entry: dict[str, Any], *, labels: dict[str, Fact]
+    ) -> Assumption:
         """Validate one model-proposed assumption entry and build it.
 
+        Args:
+            entry: One assumption object from the model response.
+            labels: The short-label-to-fact map the prompt was built from;
+                cited labels are validated against its keys and mapped back
+                to real fact ids for the recorded reasoning.
+
         Raises:
-            ValueError: If the entry cites no known fact id.
+            ValueError: If the entry cites no known fact label.
         """
         cited: set[str] = set(entry.get("based_on_fact_ids") or ())
-        unknown = cited - fact_ids
+        unknown = cited - set(labels)
         if unknown:
             raise ValueError(f"assumption cites unknown fact ids: {sorted(unknown)}")
         if not cited:
             raise ValueError("assumption must cite at least one fact id")
+        cited_fact_ids = sorted(str(labels[label].id) for label in cited)
         reasoning = str(entry["rationale"]).strip()
-        reasoning = f"{reasoning} (grounded in facts: {', '.join(sorted(cited))})"
+        reasoning = f"{reasoning} (grounded in facts: {', '.join(cited_fact_ids)})"
         return Assumption(
             statement=entry["statement"],
             reasoning=reasoning,
@@ -408,19 +430,23 @@ class BusinessAnalysisAgent(BaseAgent[ResearchResult, BusinessContext]):
         return f"{base}\nReturn at most {self._settings.max_assumptions} assumptions."
 
     @staticmethod
-    def _user_prompt(facts: tuple[Fact, ...], *, subject: str) -> str:
-        """Serialise the analysis input as compact JSON."""
+    def _user_prompt(labels: dict[str, Fact], *, subject: str) -> str:
+        """Serialise the analysis input as compact JSON.
+
+        Facts are keyed by their short label (see :meth:`_fact_labels`), not
+        their UUID, so the model can cite them back accurately.
+        """
         return json.dumps(
             {
                 "subject": subject,
                 "facts": [
                     {
-                        "id": str(fact.id),
+                        "id": label,
                         "category": fact.category,
                         "statement": fact.statement,
                         "confidence": fact.confidence_score,
                     }
-                    for fact in facts
+                    for label, fact in labels.items()
                 ],
             },
             ensure_ascii=False,

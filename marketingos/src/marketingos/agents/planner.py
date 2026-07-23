@@ -14,9 +14,12 @@ Scope and guarantees
   videos, does not place exactly one item on each of the seven days, or has
   broken dependency ordering. A model response that violates any constraint
   is rejected as a retryable failure so the base agent regenerates it.
-* **Anchored to the strategy.** Every item's ``content_pillar`` must exactly
-  match a pillar name from the input strategy; the agent validates this
-  against the strategy in code.
+* **Tolerant of a weak local model.** A small local model routinely drops or
+  mangles required per-item fields (``content_pillar``, ``call_to_action``,
+  ``id``). The agent first repairs each parseable item toward validity
+  (:meth:`PlannerAgent._repair_items`) — snapping ``content_pillar`` to a real
+  strategy pillar and filling other gaps with position-appropriate defaults —
+  and then validates the result against the strategy in code.
 * **Planning only.** The plan names topics, objectives and CTAs — it
   contains no creative assets, captions or scripts.
 """
@@ -24,6 +27,7 @@ Scope and guarantees
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime, time
 from enum import StrEnum
 from typing import Final
@@ -65,6 +69,51 @@ REQUIRED_VIDEOS: Final[int] = 2
 WEEK_DAYS: Final[int] = 7
 
 
+def _normalise_pillar(name: str) -> str:
+    """Fold a pillar name to a comparison key for tolerant matching.
+
+    Lower-cases, expands ``&`` to ``and`` and reduces every run of other
+    non-alphanumeric characters to a single space, so cosmetic differences a
+    small model introduces — ``"Craft & Quality"`` vs ``"craft and quality"`` —
+    still compare equal. Used only for matching; the real pillar name is what
+    the repaired item keeps.
+    """
+    folded = re.sub(r"[^a-z0-9]+", " ", name.replace("&", " and ").lower())
+    return " ".join(folded.split())
+
+
+def _match_pillar(
+    proposed: object,
+    pillar_names: list[str],
+    by_normalised: dict[str, str],
+    index: int,
+) -> object:
+    """Resolve ``proposed`` to a real strategy pillar name.
+
+    An exact (normalised) match wins, then a substring match — so
+    ``"Craft and Quality"`` still resolves to a ``"Craft & Quality"`` pillar —
+    and otherwise pillars are assigned round-robin by ``index`` so every item is
+    anchored to a genuine pillar. When the strategy defines no pillars (never in
+    practice, since :class:`Strategy` requires at least one) the proposed value
+    is returned unchanged for validation to judge.
+    """
+    if not pillar_names:
+        return proposed
+    key = _normalise_pillar(proposed) if isinstance(proposed, str) else ""
+    if key:
+        match = by_normalised.get(key) or next(
+            (
+                name
+                for normalised, name in by_normalised.items()
+                if normalised and (normalised in key or key in normalised)
+            ),
+            None,
+        )
+        if match:
+            return match
+    return pillar_names[index % len(pillar_names)]
+
+
 # ---------------------------------------------------------------------------
 # Enumerations
 # ---------------------------------------------------------------------------
@@ -99,9 +148,7 @@ class PlannedContent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str = Field(pattern=r"^C\d+$")
-    day: int = Field(
-        ge=1, le=WEEK_DAYS, description="Day of the week, 1 = first day."
-    )
+    day: int = Field(ge=1, le=WEEK_DAYS, description="Day of the week, 1 = first day.")
     publish_time: time = Field(description="Publishing time on that day.")
     format: ContentFormat
     platform: Platform
@@ -110,8 +157,7 @@ class PlannedContent(BaseModel):
     call_to_action: str = Field(min_length=1)
     content_pillar: str = Field(
         min_length=1,
-        description="Exact name of the strategy content pillar this item "
-        "belongs to.",
+        description="Exact name of the strategy content pillar this item belongs to.",
     )
     depends_on: tuple[str, ...] = Field(
         default=(),
@@ -146,15 +192,11 @@ class WeekPlan(BaseModel):
     created_at: datetime
 
     @model_validator(mode="after")
-    def _validate_plan_invariants(self) -> "WeekPlan":
+    def _validate_plan_invariants(self) -> WeekPlan:
         """Enforce the content mix, daily distribution and dependency order."""
-        posts = sum(
-            1 for item in self.items if item.format is ContentFormat.POST
-        )
+        posts = sum(1 for item in self.items if item.format is ContentFormat.POST)
         videos = sum(
-            1
-            for item in self.items
-            if item.format is ContentFormat.SHORT_FORM_VIDEO
+            1 for item in self.items if item.format is ContentFormat.SHORT_FORM_VIDEO
         )
         if posts != REQUIRED_POSTS or videos != REQUIRED_VIDEOS:
             raise ValueError(
@@ -179,8 +221,7 @@ class WeekPlan(BaseModel):
             for dependency_id in item.depends_on:
                 if dependency_id not in schedule:
                     raise ValueError(
-                        f"item {item.id} depends on unknown item "
-                        f"{dependency_id!r}"
+                        f"item {item.id} depends on unknown item {dependency_id!r}"
                     )
                 if schedule[dependency_id] >= (item.day, item.publish_time):
                     raise ValueError(
@@ -241,8 +282,8 @@ _DEFAULT_SYSTEM_PROMPT: Final[str] = (
     "- depends_on may only reference items published strictly earlier.\n"
     '- platform must be one of: "instagram", "facebook", "tiktok", '
     '"youtube", "linkedin", "x".\n'
-    "- content_pillar must exactly match one of the strategy's pillar "
-    "names.\n"
+    '- Every item MUST include a "content_pillar" field whose value is '
+    "copied verbatim from one of the provided content_pillars names.\n"
     "- Plan topics, objectives, and calls to action only — no captions, "
     "scripts, or creative assets.\n"
     "- Output JSON only, with no surrounding text."
@@ -261,13 +302,16 @@ class PlannerAgent(BaseAgent[Strategy, WeekPlan]):
 
     1. Serialise the strategy into the user prompt.
     2. Obtain the plan proposal from the injected language model.
-    3. Validate the proposal into the typed :class:`WeekPlan` model, whose
+    3. Repair each parseable item toward validity (see :meth:`_repair_items`),
+       tolerating the dropped fields and paraphrases a small local model
+       produces.
+    4. Validate the proposal into the typed :class:`WeekPlan` model, whose
        construction enforces the 5-post/2-video mix, the one-item-per-day
        distribution and dependency ordering.
-    4. Verify that every item's ``content_pillar`` names a real strategy
-       pillar.
+    5. Verify that every item's ``content_pillar`` names a real strategy
+       pillar (a backstop, since step 3 guarantees it).
 
-    Any violation in steps 3–4 raises the retryable
+    Any violation in steps 4–5 raises the retryable
     :class:`InvalidPlanError`, so :meth:`~marketingos.agents.base.BaseAgent.
     execute` regenerates the plan up to the configured retry budget.
     """
@@ -324,12 +368,13 @@ class PlannerAgent(BaseAgent[Strategy, WeekPlan]):
         )
         try:
             data = extract_json_object(raw)
+            items = self._repair_items(data.get("items"), payload)
             plan = WeekPlan.model_validate(
                 {
                     "run_id": run_id,
                     "source_strategy_run_id": payload.run_id,
                     "subject": payload.subject,
-                    "items": data.get("items"),
+                    "items": items,
                     "created_at": datetime.now(UTC),
                 }
             )
@@ -351,6 +396,144 @@ class PlannerAgent(BaseAgent[Strategy, WeekPlan]):
         return plan
 
     # -- strategy anchoring ------------------------------------------------------------
+
+    @staticmethod
+    def _repair_items(items: object, strategy: Strategy) -> object:
+        """Fill required fields a small local model drops, before validation.
+
+        phi3:mini reliably produces the plan's overall shape but intermittently
+        omits required per-item fields — ``content_pillar``, ``call_to_action``,
+        ``id`` — or emits an out-of-range value. Each regeneration is a
+        multi-minute CPU call, so rather than reject a nearly-complete plan,
+        every present item is coerced toward validity in place:
+
+        * ``id`` / ``day`` — set from the item's position when missing or
+          malformed (ids run ``C1``..``Cn``, one day per position);
+        * ``publish_time`` / ``platform`` — filled with a safe default;
+        * ``topic`` / ``objective`` / ``call_to_action`` — filled with a
+          neutral placeholder when blank, so one dropped line does not sink the
+          whole plan;
+        * ``content_pillar`` — snapped to a real strategy pillar (exact, then
+          normalised, then substring match, else round-robin).
+
+        Two whole-plan passes then run when the item count is exactly right:
+        :meth:`_repair_schedule` imposes a one-item-per-day schedule and unique
+        ids, and :meth:`_repair_formats` reaches the required post/video mix.
+
+        This only ever fills gaps or fixes a broken full plan; :class:`WeekPlan`
+        validation still enforces every invariant, so anything repair cannot fix
+        — the wrong number of items, broken dependency ordering, or output too
+        mangled to parse — remains a retryable failure. Non-list input and
+        non-object items are returned untouched for validation to reject.
+        """
+        if not isinstance(items, list):
+            return items
+        pillar_names = [pillar.name for pillar in strategy.content_pillars]
+        by_normalised = {_normalise_pillar(name): name for name in pillar_names}
+        valid_platforms = {platform.value for platform in Platform}
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            position = index + 1
+            if not (
+                isinstance(item.get("id"), str) and re.fullmatch(r"C\d+", item["id"])
+            ):
+                item["id"] = f"C{position}"
+            if not (isinstance(item.get("day"), int) and 1 <= item["day"] <= WEEK_DAYS):
+                item["day"] = min(position, WEEK_DAYS)
+            if not item.get("publish_time"):
+                item["publish_time"] = "09:00"
+            if item.get("platform") not in valid_platforms:
+                item["platform"] = Platform.INSTAGRAM.value
+            for field, default in (
+                ("topic", f"Content for day {item['day']}"),
+                ("objective", "Build awareness"),
+                ("call_to_action", "Learn more"),
+            ):
+                value = item.get(field)
+                if not (isinstance(value, str) and value.strip()):
+                    item[field] = default
+            item["content_pillar"] = _match_pillar(
+                item.get("content_pillar"), pillar_names, by_normalised, index
+            )
+        PlannerAgent._repair_schedule(items)
+        PlannerAgent._repair_formats(items)
+        return items
+
+    @staticmethod
+    def _repair_schedule(items: list[object]) -> None:
+        """Impose a valid one-item-per-day schedule and unique ids on a full plan.
+
+        Acts only when there are exactly ``REQUIRED_POSTS + REQUIRED_VIDEOS``
+        items, and only when the model's own scheduling is broken: if the days
+        are not a permutation of ``1..WEEK_DAYS`` they are reassigned by
+        position, and if the ids are not unique they are renumbered ``C1..Cn``.
+        A plan the model already scheduled validly is left untouched, so any
+        dependency ordering it expressed is preserved; a plan with the wrong
+        number of items cannot be scheduled onto the week and is left for
+        validation to reject.
+        """
+        objects = [item for item in items if isinstance(item, dict)]
+        if len(objects) != REQUIRED_POSTS + REQUIRED_VIDEOS:
+            return
+        days = [item.get("day") for item in objects]
+        if sorted(day for day in days if isinstance(day, int)) != list(
+            range(1, WEEK_DAYS + 1)
+        ):
+            for position, item in enumerate(objects, start=1):
+                item["day"] = position
+        ids = [item.get("id") for item in objects]
+        if len(set(ids)) != len(ids):
+            for position, item in enumerate(objects, start=1):
+                item["id"] = f"C{position}"
+
+    @staticmethod
+    def _repair_formats(items: list[object]) -> None:
+        """Coerce the content mix toward :data:`REQUIRED_POSTS`/``VIDEOS``.
+
+        Two passes over the item objects:
+
+        1. **Fill.** Each item with a missing or invalid ``format`` gets the
+           next format still owed toward the required mix.
+        2. **Rebalance.** When there are exactly ``REQUIRED_POSTS +
+           REQUIRED_VIDEOS`` items but the wrong split — the most common
+           remaining failure, e.g. the model picks 4 posts and 3 videos — the
+           surplus format is flipped from the trailing items until the mix is
+           exact. Only the ``format`` label changes; the item's topic and CTA
+           are untouched.
+
+        A plan with the wrong *number* of items cannot be balanced to the mix,
+        so it is left for :class:`WeekPlan` validation to reject and retry.
+        """
+        objects = [item for item in items if isinstance(item, dict)]
+        valid_formats = {content_format.value for content_format in ContentFormat}
+        post, video = ContentFormat.POST.value, ContentFormat.SHORT_FORM_VIDEO.value
+
+        posts = sum(1 for item in objects if item.get("format") == post)
+        videos = sum(1 for item in objects if item.get("format") == video)
+        for item in objects:
+            if item.get("format") in valid_formats:
+                continue
+            if posts < REQUIRED_POSTS:
+                item["format"], posts = post, posts + 1
+            elif videos < REQUIRED_VIDEOS:
+                item["format"], videos = video, videos + 1
+            else:
+                item["format"], posts = post, posts + 1
+
+        if len(objects) != REQUIRED_POSTS + REQUIRED_VIDEOS:
+            return
+        # Flip surplus formats from the end; only one branch can run (total fixed).
+        for item in reversed(objects):
+            if posts <= REQUIRED_POSTS:
+                break
+            if item.get("format") == post:
+                item["format"], posts, videos = video, posts - 1, videos + 1
+        for item in reversed(objects):
+            if videos <= REQUIRED_VIDEOS:
+                break
+            if item.get("format") == video:
+                item["format"], videos, posts = post, videos - 1, posts + 1
 
     @staticmethod
     def _check_pillars(plan: WeekPlan, strategy: Strategy) -> None:

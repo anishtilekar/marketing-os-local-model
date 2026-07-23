@@ -102,10 +102,13 @@ class CreativeTemplate(BaseModel):
 def _default_templates() -> tuple[CreativeTemplate, ...]:
     """Built-in templates used when none are configured."""
     return (
+        # 512x512 is Stable Diffusion 1.5's native resolution and the safe
+        # ceiling for local CPU generation: a 1080px render needs an ~11 GB
+        # working buffer that OOMs 16 GB machines, so templates render at 512.
         CreativeTemplate(
             name="square_feed_post",
-            width=1080,
-            height=1080,
+            width=512,
+            height=512,
             layout=(
                 "single focal subject, centered composition, generous "
                 "negative space in the upper third for overlay text"
@@ -114,8 +117,8 @@ def _default_templates() -> tuple[CreativeTemplate, ...]:
         ),
         CreativeTemplate(
             name="portrait_feed_post",
-            width=1080,
-            height=1350,
+            width=512,
+            height=512,
             layout=(
                 "vertical composition, subject in the lower two thirds, "
                 "headline space at the top"

@@ -472,6 +472,10 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
         approved_assets = tuple(
             creative.asset.asset_id for creative in payload.creatives.creatives
         )
+        # Present assets under short labels (IMG1, IMG2, …) the model can echo
+        # into asset_references — the real asset ids are opaque 36-char UUIDs a
+        # small local model cannot copy verbatim; see _asset_labels.
+        asset_labels = self._asset_labels(approved_assets)
         video_items = sorted(
             (
                 item
@@ -488,6 +492,7 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
                     brand_voice=payload.captions.brand_voice,
                     subject=payload.week_plan.subject,
                     approved_assets=approved_assets,
+                    asset_labels=asset_labels,
                     run_id=run_id,
                 )
                 for item in video_items
@@ -511,6 +516,22 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
 
     # -- per-item direction ----------------------------------------------------------
 
+    @staticmethod
+    def _asset_labels(approved_assets: tuple[str, ...]) -> dict[str, str]:
+        """Map short labels (``IMG1``, ``IMG2``, …) to real asset ids.
+
+        Approved creative assets carry opaque ``img_<uuid>`` ids that a small
+        local model cannot reproduce verbatim in ``asset_references`` — it
+        either drops them (losing the creative reuse) or mangles them (failing
+        the reference check). Presenting each under a short label the model can
+        echo, then mapping the label back here, keeps video-to-image reuse
+        working without depending on UUID-copying accuracy.
+        """
+        return {
+            f"IMG{index}": asset_id
+            for index, asset_id in enumerate(approved_assets, start=1)
+        }
+
     async def _direct_video(
         self,
         item: PlannedContent,
@@ -519,6 +540,7 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
         brand_voice: str,
         subject: str,
         approved_assets: tuple[str, ...],
+        asset_labels: dict[str, str],
         run_id: str,
     ) -> VideoCreative:
         """Draft, validate and render the direction for one video item."""
@@ -529,11 +551,19 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
                 caption=caption,
                 brand_voice=brand_voice,
                 subject=subject,
-                approved_assets=approved_assets,
+                asset_labels=asset_labels,
             ),
         )
         try:
             data = extract_json_object(raw)
+            references = data.get("asset_references")
+            if isinstance(references, list):
+                # Translate the short labels the model echoed back to real asset
+                # ids; unknown labels are left as-is so the reference check below
+                # still rejects genuinely invalid ones.
+                data["asset_references"] = [
+                    asset_labels.get(str(ref), str(ref)) for ref in references
+                ]
             direction = VideoDirection.model_validate(
                 {**data, "item_id": item.id}
             )
@@ -585,9 +615,14 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
         caption: Caption,
         brand_voice: str,
         subject: str,
-        approved_assets: tuple[str, ...],
+        asset_labels: dict[str, str],
     ) -> str:
-        """Serialise the direction input as compact JSON."""
+        """Serialise the direction input as compact JSON.
+
+        ``approved_asset_ids`` are the short labels (see :meth:`_asset_labels`),
+        not the real asset ids, so the model can echo them back accurately in
+        ``asset_references``.
+        """
         return json.dumps(
             {
                 "subject": subject,
@@ -608,7 +643,7 @@ class VideoDirectorAgent(BaseAgent[VideoBrief, VideoPackage]):
                     "keywords": list(caption.keywords),
                 },
                 "brand_voice": brand_voice,
-                "approved_asset_ids": list(approved_assets),
+                "approved_asset_ids": list(asset_labels.keys()),
             },
             ensure_ascii=False,
         )

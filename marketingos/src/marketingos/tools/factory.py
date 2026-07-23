@@ -39,8 +39,12 @@ from marketingos.tools.image import (
 )
 from marketingos.tools.image import (
     FLUX_DEFAULT_MODEL,
+    IDEOGRAM_DEFAULT_MODEL,
+    LEONARDO_DEFAULT_MODEL,
     FluxSchnellClient,
     GeminiImageClient,
+    IdeogramClient,
+    LeonardoClient,
     PlaceholderImageClient,
     StableDiffusionCppClient,
 )
@@ -117,6 +121,27 @@ def _build_placeholder_image(
     return PlaceholderImageClient()
 
 
+def _build_ideogram_image(models: ModelSettings, guard: CostGuard) -> ImageGenerationPort:
+    # Ideogram 4.0 on Together; API key read from TOGETHER_API_KEY by the
+    # client (same key as flux_schnell). Model override via default_image_model.
+    return IdeogramClient(
+        cost_guard=guard,
+        model=models.default_image_model or IDEOGRAM_DEFAULT_MODEL,
+        cost_per_image=models.image_cost_per_image,
+    )
+
+
+def _build_leonardo_image(models: ModelSettings, guard: CostGuard) -> ImageGenerationPort:
+    # default_image_model is an optional model-UUID override; unset falls back
+    # to LeonardoClient's economical default (see leonardo_client.py). API key
+    # is read from LEONARDO_API_KEY by the client, like the other hosted paths.
+    return LeonardoClient(
+        cost_guard=guard,
+        model=models.default_image_model or LEONARDO_DEFAULT_MODEL,
+        cost_per_image=models.image_cost_per_image,
+    )
+
+
 def _build_sd_cpp_image(models: ModelSettings, guard: CostGuard) -> ImageGenerationPort:
     # model_path/lora_dir/binary_path are machine-local install paths, read
     # from environment variables inside StableDiffusionCppClient itself
@@ -128,6 +153,8 @@ def _build_sd_cpp_image(models: ModelSettings, guard: CostGuard) -> ImageGenerat
 _IMAGE_PROVIDERS: dict[str, ImageBuilder] = {
     "gemini": _build_gemini_image,
     "flux_schnell": _build_flux_image,
+    "ideogram": _build_ideogram_image,
+    "leonardo": _build_leonardo_image,
     "placeholder": _build_placeholder_image,
     "sd_cpp": _build_sd_cpp_image,
 }

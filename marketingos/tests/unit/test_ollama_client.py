@@ -19,6 +19,7 @@ from marketingos.models.cost import CostLedger
 from marketingos.services.cost_guard import CostGuard
 from marketingos.tools.llm.ollama_client import (
     DEFAULT_MODEL,
+    LOCAL_MAX_OUTPUT_TOKENS,
     OllamaClient,
 )
 
@@ -80,6 +81,7 @@ async def test_generate_sends_expected_request() -> None:
     assert body["system"] == "sys"
     assert body["prompt"] == "usr"
     assert body["stream"] is False
+    assert body["format"] == "json"
     assert recorder.url is not None and recorder.url.endswith("/api/generate")
 
 
@@ -93,6 +95,41 @@ async def test_cost_is_always_zero() -> None:
 
     assert len(ledger.entries) == 1
     assert ledger.entries[0].actual_cost == Decimal("0")
+
+
+async def test_num_predict_capped_for_local_inference() -> None:
+    """A hosted-API-sized max_tokens (8192) is clamped to a CPU-sane ceiling.
+
+    Forwarding models.max_tokens verbatim as num_predict is what made the
+    strategist step run for minutes and hit the request timeout.
+    """
+    recorder = OllamaRecorder()
+    client = OllamaClient(
+        cost_guard=_guard(),
+        default_max_output_tokens=8192,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+    )
+
+    await client.complete(system_prompt="sys", user_prompt="usr")
+
+    options = recorder.request_body["options"]
+    assert isinstance(options, dict)
+    assert options["num_predict"] == LOCAL_MAX_OUTPUT_TOKENS
+
+
+async def test_read_timeout_raises_actionable_message() -> None:
+    """A read timeout must report the timeout, not an empty httpx message."""
+
+    def _timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("", request=request)
+
+    client = OllamaClient(
+        cost_guard=_guard(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_timeout)),
+    )
+
+    with pytest.raises(ToolExecutionError, match="timed out"):
+        await client.complete(system_prompt="sys", user_prompt="usr")
 
 
 async def test_connect_error_raises_actionable_message() -> None:
